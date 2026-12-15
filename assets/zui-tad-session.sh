@@ -50,4 +50,12 @@ if [ -x "$autostart" ]; then
     "$autostart" >>"$state/autostart.log" 2>&1 &
 fi
 
-exec "$bin" --drm-render "$@" >>"$state/zui-tad.log" 2>&1
+# Не exec: код выхода композитора должен попасть в лог, иначе первый неудачный
+# вход в сессию выглядит как «чёрный экран и ничего».
+echo "zui-tad: старт композитора ($bin --drm-render)" >>"$state/zui-tad.log"
+set +e
+"$bin" --drm-render "$@" >>"$state/zui-tad.log" 2>&1
+code=$?
+set -e
+echo "zui-tad: композитор завершился, код $code" >>"$state/zui-tad.log"
+exit "$code"

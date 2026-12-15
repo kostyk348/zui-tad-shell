@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1]
+
+### Fixed
+
+- `zui-tad-session` records the compositor's exit code (`zui-tad: композитор завершился, код N`)
+  in `~/.local/state/zui-tad/zui-tad.log`. Without it the first failed login looked like
+  "black screen and nothing": `set -e` aborted the wrapper before the code was written.
+
 ## [0.3.0]
 
 ### Added
