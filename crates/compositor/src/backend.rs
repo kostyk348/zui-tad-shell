@@ -21,8 +21,8 @@ use phosphor::theme::Palette;
 use smithay::{
     backend::{
         input::{
-            AbsolutePositionEvent, Axis, ButtonState, InputEvent, KeyState, KeyboardKeyEvent,
-            PointerAxisEvent, PointerButtonEvent,
+            AbsolutePositionEvent, Axis, ButtonState, InputBackend, InputEvent, KeyState,
+            KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
         renderer::{
             element::{
@@ -634,6 +634,101 @@ fn handle_winit_event(
     }
 }
 
+/// Обработка события ввода от любого `InputBackend` (libinput/DRM-сессия).
+///
+/// Та же логика, что в `handle_winit_event`, но без winit-специфичных событий:
+/// клавиатура, относительное и абсолютное движение указателя, кнопки, колесо.
+pub(crate) fn handle_input_event<B: InputBackend>(
+    state: &mut CompositorState,
+    event: InputEvent<B>,
+    keyboard: &KeyboardHandle<CompositorState>,
+    pointer: &PointerHandle<CompositorState>,
+) {
+    match event {
+        InputEvent::Keyboard { event } => {
+            let keycode = event.key_code();
+            let key_state = event.state();
+            let serial = state.next_serial();
+            let time = state.frame_time_ms;
+            keyboard.input::<(), _>(state, keycode, key_state, serial, time, |st, mods, sym| {
+                if key_state != KeyState::Pressed {
+                    return FilterResult::Forward;
+                }
+                let raw = sym.modified_sym();
+                if handle_shortcut(st, mods.logo, mods.alt, mods.shift, raw.into(), serial) {
+                    FilterResult::Intercept(())
+                } else {
+                    FilterResult::Forward
+                }
+            });
+        }
+        InputEvent::PointerMotionAbsolute { event } => {
+            state.pointer_pos = Point2::new(event.x() as f32, event.y() as f32);
+            apply_pointer_motion(state);
+            update_pointer_focus(state, pointer);
+        }
+        InputEvent::PointerMotion { event } => {
+            let delta = event.delta();
+            let vp = state.viewport();
+            let max_x = (vp.x as f32 - 1.0).max(0.0);
+            let max_y = (vp.y as f32 - 1.0).max(0.0);
+            state.pointer_pos = Point2::new(
+                (state.pointer_pos.x + delta.x as f32).clamp(0.0, max_x),
+                (state.pointer_pos.y + delta.y as f32).clamp(0.0, max_y),
+            );
+            apply_pointer_motion(state);
+            update_pointer_focus(state, pointer);
+        }
+        InputEvent::PointerButton { event } => {
+            let serial = state.next_serial();
+            let time = state.frame_time_ms;
+            let pressed = event.state() == ButtonState::Pressed;
+            let code = event.button_code();
+            if code == 0x110 {
+                if pressed {
+                    on_primary_press(state, keyboard, serial);
+                } else {
+                    let was_resize = state.interact.resize_handle().is_some();
+                    if let Some(id) = state.interact.grab_id() {
+                        if was_resize {
+                            push_configure(state, id, true);
+                        } else {
+                            let threshold = snap_threshold(state);
+                            state.canvas.snap(id, threshold);
+                        }
+                    }
+                    state.interact.end();
+                }
+            }
+            update_pointer_focus(state, pointer);
+            pointer.button(
+                state,
+                &ButtonEvent {
+                    serial,
+                    time,
+                    button: code,
+                    state: event.state(),
+                },
+            );
+        }
+        InputEvent::PointerAxis { event } => {
+            let dx = event.amount(Axis::Horizontal).unwrap_or(0.0) as f32;
+            let dy = event.amount(Axis::Vertical).unwrap_or(0.0) as f32;
+            let mods = keyboard.modifier_state();
+            if mods.logo {
+                let factor = (1.0 - dy * 0.0025).clamp(0.5, 2.0);
+                let cursor = cgmath::Vector2::new(state.pointer_pos.x, state.pointer_pos.y);
+                state.camera.zoom_at(cursor, factor);
+            } else if mods.alt {
+                state.camera.pan(cgmath::Vector2::new(dx, 0.0));
+            } else {
+                state.camera.pan(cgmath::Vector2::new(dx, dy));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Позиция курсора изменилась: применить drag/pan.
 fn apply_pointer_motion(state: &mut CompositorState) {
     let screen = state.pointer_pos;
@@ -1109,7 +1204,7 @@ fn dispatch_action(state: &mut CompositorState, action: Action) {
 // ------------------------------------------------------------------ сессия
 
 /// Загрузить сессию холста: окна приходят dormant-плейсхолдерами, камера — как была.
-fn load_session(state: &mut CompositorState) {
+pub(crate) fn load_session(state: &mut CompositorState) {
     let path = state.session_path.clone();
     let Ok(text) = std::fs::read_to_string(&path) else {
         tracing::info!("session: файла нет ({}) — чистый холст", path.display());
@@ -1132,7 +1227,7 @@ fn load_session(state: &mut CompositorState) {
 }
 
 /// Сохранить сессию холста (окна + кластеры + камера + закладки/якоря).
-fn save_session(state: &CompositorState) {
+pub(crate) fn save_session(state: &CompositorState) {
     let session =
         canvas_engine::Session::from_scene(&state.canvas, state.camera.center, state.camera.zoom);
     let json = session.to_json();
@@ -1150,7 +1245,7 @@ fn save_session(state: &CompositorState) {
 }
 
 /// Грубая подпись состояния холста — чтобы не писать файл без изменений.
-fn session_signature(state: &CompositorState) -> u64 {
+pub(crate) fn session_signature(state: &CompositorState) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     state.canvas.len().hash(&mut h);

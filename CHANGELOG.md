@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.3.0]
+
+### Added
+
+- **A real TTY session** (`zui-compositor --drm-render`): one calloop loop that owns a libseat
+  seat (VT pause/activate), a Wayland socket, libinput (keyboard, relative and absolute pointer,
+  wheel), vblank-driven flips and two double-buffered dumb buffers. The first frame is a modeset
+  `commit`, the rest are `page_flip`; the canvas is composed by the same CPU compositor that
+  serves `wlr-screencopy`, so no GL, GBM or dmabuf is involved (clients go through `wl_shm`).
+- **Card selection by connector**: the DRM backend walks `/dev/dri/card*`, takes the first card
+  with a connected connector and derives the CRTC from that connector's encoder (fallback: the
+  first CRTC of the card's resource set). Old code took `card0` and the first CRTC blindly.
+- `zui-tad-session` runs `--drm-render`, exports `WAYLAND_DISPLAY=zui-tad-0`, and starts
+  `xwayland-satellite` only after the compositor's socket exists. Logs:
+  `~/.local/state/zui-tad/zui-tad.log`.
+- `install.sh` writes the session entry with an absolute `Exec` (so `--user` works), installs only
+  into `wayland-sessions` (a Wayland compositor does not belong in `xsessions`), and respects
+  `CARGO_FLAGS` and `ZUI_BIN`.
+
+### Fixed
+
+- Removed the stale `zui-tad-shell.desktop` / `zui-tad-shell-session.sh` pair: it pointed at a
+  `zui-tad-shell` binary that does not exist any more.
+- The session wrapper no longer hard-codes `/usr/local/bin/zui-compositor`.
+
+### Not verified here
+
+- The TTY session is compiled and wired, but the dev box runs X11 and holds DRM master, so it
+  cannot be exercised from inside a session. The honest check is one login on real hardware;
+  the log path above is where the first run will say what happened.
+
 ## [0.2.0]
 
 ### Added

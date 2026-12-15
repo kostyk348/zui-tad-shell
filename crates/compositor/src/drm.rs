@@ -1,21 +1,50 @@
-//! DRM/TTY: слой 0 — сессия, карта, план вывода.
+//! DRM/TTY: libseat-сессия, карта, план вывода и настоящая TTY-сессия.
 //!
-//! Что здесь ЕСТЬ: libseat-сессия, открытие DRM-карты через неё, перечисление
-//! crtc и коннекторов с режимами (через sysfs, чтобы не зависеть от
-//! невыверенных API). Это запускается на TTY и печатает план вывода.
+//! Слой 0 (`--drm`): сессия, открытие карт через libseat, перечисление crtc и
+//! коннекторов — безопасная проба, ничего не захватывает.
 //!
-//! Чего здесь НЕТ: поверхностей, dumb-буферов, композитинга и page-flip.
-//! Точный план и выверенные сигнатуры — `docs/DRM-DESIGN.md` (путь A:
-//! dumb buffer + наш CPU-композитор, GL не нужен, т.к. dmabuf мы не
-//! регистрируем и клиенты идут через wl_shm).
+//! Слой 1 (`--drm-render`): полноценный calloop-цикл на TTY:
+//!   * libseat-сессия и её notifier (пауза/активация при переключении VT);
+//!   * Wayland-сокет (`ListeningSocketSource`) — клиенты подключаются;
+//!   * libinput (`LibinputInputBackend`) — клавиатура, мышь, колесо;
+//!   * vblank (`DrmDeviceNotifier`) — кадр уходит на экран по событиям flip;
+//!   * два dumb-буфера (double buffering) + CPU-композитор (`crate::cpu::compose`);
+//!   * первый кадр — `commit` (modeset), дальше — `page_flip`.
+//!
+//! Путь A: GL не нужен, dmabuf не регистрируем, клиенты идут через wl_shm.
 
+use crate::state::{ClientData, CompositorState};
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use smithay::backend::{
-    drm::{DrmDevice, DrmDeviceFd},
-    session::{libseat::LibSeatSession, Session},
+    drm::{
+        DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, DrmSurface, PlaneConfig, PlaneState,
+    },
+    libinput::{LibinputInputBackend, LibinputSessionInterface},
+    session::{libseat::LibSeatSession, Event as SessionEvent, Session},
 };
+use smithay::reexports::calloop::{
+    timer::{TimeoutAction, Timer},
+    EventLoop,
+};
+use smithay::reexports::drm::{
+    buffer::{Buffer as DrmBuffer, DrmFourcc},
+    control::{
+        connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as DrmControlDevice, Mode,
+    },
+};
+use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
+use smithay::reexports::wayland_server::Display;
+use smithay::utils::{Physical, Rectangle, Transform};
+use smithay::wayland::socket::ListeningSocketSource;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tad_core::GraphStore;
+
+/// Номинальный интервал тика (≈60 Гц; реальный темп задаёт vblank).
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Список карт `/dev/dri/card*`.
 fn card_paths() -> Vec<PathBuf> {
@@ -110,57 +139,92 @@ pub fn probe_and_plan() -> Result<usize> {
     if usable == 0 {
         println!("итог: ни одна карта не открылась (занята? нет прав? мы внутри чужой сессии?)");
     } else {
-        println!("итог: карт открыто {usable}. Следующий шаг — dumb buffer + CPU-композитор + page_flip,");
-        println!("план и сигнатуры: docs/DRM-DESIGN.md (путь A).");
+        println!("итог: карт открыто {usable}. TTY-сессия: zui-compositor --drm-render");
     }
     Ok(usable)
 }
 
-// ---------------------------------------------------------------- слой 1: рендер
+// ---------------------------------------------------------------- слой 1: calloop
 
-/// Отправить кадр холста на DRM-поверхность через dumb buffer.
-///
-/// Путь A (без GL): мы не регистрируем `zwp_linux_dmabuf`, клиенты рисуют в
-/// `wl_shm`, а композитор и так CPU (`crate::cpu::compose`). Здесь кадр
-/// копируется в память dumb-буфера и уходит в `page_flip`.
-///
-/// ⚠ Компилируется, но в рантайме НЕ проверено: в среде разработки X11 держит
-/// DRM-master и свободного VT нет. Это единственная проверка, возможная здесь.
-pub fn present_frame(
-    state: &mut crate::state::CompositorState,
+/// Выбранный выход: подключённый коннектор, его режим и CRTC.
+fn pick_output(device: &mut DrmDevice) -> Option<(connector::Handle, Mode, crtc::Handle)> {
+    let res = device.resource_handles().ok()?;
+    for c in res.connectors.iter().copied() {
+        let Ok(info) = device.get_connector(c, true) else {
+            continue;
+        };
+        if info.state() != connector::State::Connected {
+            continue;
+        }
+        let Some(mode) = info.modes().first().copied() else {
+            continue;
+        };
+        let mut crtc_handle = None;
+        for enc in info.encoders() {
+            if let Ok(einfo) = device.get_encoder(*enc) {
+                if let Some(h) = einfo.crtc() {
+                    if res.crtcs.contains(&h) {
+                        crtc_handle = Some(h);
+                        break;
+                    }
+                }
+            }
+        }
+        let crtc = crtc_handle.or_else(|| res.crtcs.first().copied())?;
+        return Some((c, mode, crtc));
+    }
+    None
+}
+
+/// Один dumb-буфер + зарегистрированный framebuffer.
+struct Frame {
+    dumb: DumbBuffer,
+    fb: framebuffer::Handle,
+}
+
+/// Состояние TTY-сессии (всё, что нужно колбэкам calloop).
+struct DrmData {
+    state: CompositorState,
+    display: Display<CompositorState>,
+    device: DrmDevice,
+    surface: DrmSurface,
+    crtc: crtc::Handle,
+    keyboard: smithay::input::keyboard::KeyboardHandle<CompositorState>,
+    pointer: smithay::input::pointer::PointerHandle<CompositorState>,
+    size: (u32, u32),
+    frames: [Frame; 2],
+    next: usize,
+    need_modeset: bool,
+    flip_pending: bool,
+    active: bool,
+    started: Instant,
+    frame_no: u64,
+    last_log: Instant,
+}
+
+/// Отрисовать холст в dumb-буфер (XRGB8888 в памяти — BGRA).
+fn draw_frame(
     device: &DrmDevice,
-    surface: &smithay::backend::drm::DrmSurface,
+    frame: &mut Frame,
+    state: &mut CompositorState,
     size: (u32, u32),
 ) -> Result<()> {
-    use smithay::backend::drm::{PlaneConfig, PlaneState};
-    use smithay::reexports::drm::buffer::{Buffer as DrmBuffer, DrmFourcc};
-    use smithay::reexports::drm::control::Device as DrmControlDevice;
-    use smithay::utils::{Physical, Rectangle, Transform};
-
     let (w, h) = (size.0.max(1), size.1.max(1));
-    let fd = device.device_fd();
-
-    // 1. Кадр на CPU — тот же композитор, что отдаёт screencopy.
-    let frame = crate::cpu::compose(state, (w, h));
-
-    // 2. Dumb buffer (drm-крейт: его буфер МАППИРУЕТСЯ, в отличие от
-    //    smithay::backend::allocator::dumb::DumbBuffer, у которого нет map).
-    let mut dumb = device
-        .create_dumb_buffer((w, h), DrmFourcc::Xrgb8888, 32)
-        .context("create_dumb_buffer")?;
-    let pitch = DrmBuffer::pitch(&dumb) as usize;
+    let img = crate::cpu::compose_with_cursor(state, (w, h));
+    let src = img.data();
+    let pitch = DrmBuffer::pitch(&frame.dumb) as usize;
     {
         let mut map = device
-            .map_dumb_buffer(&mut dumb)
+            .map_dumb_buffer(&mut frame.dumb)
             .context("map_dumb_buffer")?;
-        let src = frame.data();
+        let len = map.len();
         for y in 0..h as usize {
             let srow = y * w as usize * 4;
             let drow = y * pitch;
             for x in 0..w as usize {
                 let s = srow + x * 4;
                 let d = drow + x * 4;
-                if d + 2 < map.len() {
+                if d + 2 < len {
                     // XRGB8888 в памяти — BGRA
                     map[d] = src[s + 2];
                     map[d + 1] = src[s + 1];
@@ -169,55 +233,103 @@ pub fn present_frame(
             }
         }
     }
-
-    // 3. Framebuffer (drm-крейт умеет делать его прямо из DumbBuffer).
-    let fb = device
-        .add_framebuffer(&dumb, 24, 32)
-        .context("add_framebuffer")?;
-
-    // 4. Page-flip на primary-плоскости.
-    let planes = surface.planes();
-    let plane = planes.primary.first().context("нет primary-плоскости")?;
-    let cfg = PlaneConfig {
-        src: Rectangle::from_size((w as f64, h as f64).into()),
-        dst: Rectangle::<i32, Physical>::from_size((w as i32, h as i32).into()),
-        transform: Transform::Normal,
-        alpha: 1.0,
-        damage_clips: None,
-        fb,
-        fence: None,
-    };
-    surface
-        .page_flip(
-            [PlaneState {
-                handle: plane.handle,
-                config: Some(cfg),
-            }],
-            true,
-        )
-        .context("page_flip")?;
-    let _ = fd;
     Ok(())
 }
 
-/// Слой 1: сессия + первый подключённый выход + цикл рендера.
-///
-/// Осознанные ограничения этой версии (и почему так):
-///
-/// * НЕТ vblank-синхронизации: `DrmDeviceNotifier` — calloop-источник, а цикл
-///   у нас свой; кадры идут с фиксированным интервалом (возможен tearing);
-/// * НЕТ ввода: `LibinputInputBackend` — тоже calloop-источник;
-/// * один выход (первый подключённый), без hotplug.
-///
-/// Всё это снимается переходом на calloop — см. docs/ROADMAP.md.
-///
-/// Запуск: `zui-compositor --drm-render` ИЗ TTY (забирает консоль!).
-pub fn run_drm_session(
-    store: std::sync::Arc<parking_lot::Mutex<tad_core::GraphStore>>,
-) -> Result<()> {
-    use smithay::reexports::drm::control::Device as DrmControlDevice;
+/// Собрать кадр и отдать его на primary-плоскость: первый — `commit`,
+/// дальше `page_flip` (ждём vblank через `DrmDeviceNotifier`).
+fn present(data: &mut DrmData) -> Result<()> {
+    let i = data.next;
+    let size = data.size;
+    draw_frame(&data.device, &mut data.frames[i], &mut data.state, size)?;
 
-    let (mut session, _notifier) =
+    let plane = data
+        .surface
+        .planes()
+        .primary
+        .first()
+        .context("нет primary-плоскости")?
+        .handle;
+    let cfg = PlaneConfig {
+        src: Rectangle::from_size((size.0 as f64, size.1 as f64).into()),
+        dst: Rectangle::<i32, Physical>::from_size((size.0 as i32, size.1 as i32).into()),
+        transform: Transform::Normal,
+        alpha: 1.0,
+        damage_clips: None,
+        fb: data.frames[i].fb,
+        fence: None,
+    };
+    let planes = [PlaneState {
+        handle: plane,
+        config: Some(cfg),
+    }];
+    if data.need_modeset {
+        data.surface.commit(planes, true).context("commit")?;
+        data.need_modeset = false;
+    } else {
+        data.surface.page_flip(planes, true).context("page_flip")?;
+    }
+    data.next = 1 - i;
+    data.flip_pending = true;
+    data.frame_no += 1;
+    Ok(())
+}
+
+/// Один тик таймера (≈60 Гц): Wayland, screencopy, кадр, автосейв, лог.
+fn tick(data: &mut DrmData) {
+    data.state.frame_time_ms = data.started.elapsed().as_millis() as u32;
+
+    {
+        let DrmData { display, state, .. } = data;
+        if let Err(e) = display.dispatch_clients(state) {
+            tracing::warn!("dispatch_clients: {e}");
+        }
+        let _ = display.flush_clients();
+    }
+
+    crate::screencopy::process(&mut data.state);
+
+    if data.active && !data.flip_pending {
+        if let Err(e) = present(data) {
+            tracing::warn!("present: {e:#}");
+        }
+    }
+
+    // автосейв сессии холста раз в 5 с (только если подпись изменилась)
+    if data.state.last_session_save.elapsed() > Duration::from_secs(5) {
+        let sig = crate::backend::session_signature(&data.state);
+        if sig != data.state.last_session_sig {
+            crate::backend::save_session(&data.state);
+            data.state.last_session_sig = sig;
+        }
+        data.state.last_session_save = Instant::now();
+    }
+
+    if data.last_log.elapsed() > Duration::from_secs(10) {
+        tracing::info!(
+            "drm: кадров {}, окон {}, zoom {:.2}",
+            data.frame_no,
+            data.state.canvas.len(),
+            data.state.camera.zoom
+        );
+        data.last_log = Instant::now();
+    }
+}
+
+/// Слой 1: настоящая TTY-сессия (Wayland + ввод + vblank).
+///
+/// Запуск: `zui-compositor --drm-render` ИЗ TTY / из сессии SDDM (забирает консоль!).
+pub fn run_drm_session(store: Arc<Mutex<GraphStore>>) -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive("compositor=info".parse()?),
+        )
+        .try_init()
+        .ok();
+
+    // 1. libseat-сессия: даёт master-права на карту и обработку VT-переключений.
+    let (mut session, session_notifier) =
         LibSeatSession::new().context("libseat (нужен seat/VT: запускать из TTY)")?;
     tracing::info!(
         "libseat: seat={}, active={}",
@@ -225,66 +337,196 @@ pub fn run_drm_session(
         session.is_active()
     );
 
-    let path = card_paths()
-        .into_iter()
-        .next()
-        .context("нет /dev/dri/card*")?;
-    let fd = session
-        .open(&path, OFlags::RDWR | OFlags::CLOEXEC)
-        .with_context(|| format!("сессия не дала fd на {}", path.display()))?;
-    let (mut device, _dev_notifier) =
-        DrmDevice::new(DrmDeviceFd::new(fd.into()), false).context("DrmDevice::new")?;
-
-    // Первый подключённый коннектор и его предпочтительный режим.
-    let res = device.resource_handles().context("resource_handles")?;
-    let mut chosen: Option<(
-        smithay::reexports::drm::control::connector::Handle,
-        smithay::reexports::drm::control::Mode,
+    // 2. Карта с подключённым коннектором.
+    let mut picked: Option<(
+        PathBuf,
+        DrmDevice,
+        DrmDeviceNotifier,
+        connector::Handle,
+        Mode,
+        crtc::Handle,
     )> = None;
-    for c in &res.connectors {
-        if let Ok(info) = device.get_connector(*c, true) {
-            if info.state() == smithay::reexports::drm::control::connector::State::Connected {
-                if let Some(mode) = info.modes().first().copied() {
-                    chosen = Some((*c, mode));
-                    break;
-                }
+    for path in card_paths() {
+        let fd = match session.open(&path, OFlags::RDWR | OFlags::CLOEXEC) {
+            Ok(fd) => fd,
+            Err(e) => {
+                tracing::warn!("{}: сессия не дала fd: {e:?}", path.display());
+                continue;
             }
+        };
+        let (mut device, notifier) = match DrmDevice::new(DrmDeviceFd::new(fd.into()), false) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("{}: DrmDevice::new: {e}", path.display());
+                continue;
+            }
+        };
+        match pick_output(&mut device) {
+            Some((conn, mode, crtc)) => {
+                picked = Some((path, device, notifier, conn, mode, crtc));
+                break;
+            }
+            None => tracing::warn!("{}: нет подключённого коннектора с режимом", path.display()),
         }
     }
-    let (connector, mode) = chosen.context("нет подключённого коннектора с режимом")?;
-    let crtc = res.crtcs.first().copied().context("нет crtc")?;
+    let (path, mut device, drm_notifier, connector, mode, crtc) =
+        picked.context("нет пригодной DRM-карты с подключённым коннектором")?;
+
     let surface = device
         .create_surface(crtc, mode, &[connector])
         .context("create_surface")?;
+    let (w, h) = (mode.size().0 as u32, mode.size().1 as u32);
     tracing::info!(
-        "TTY-сессия: {} режим {}x{}@{} — рендер пошёл (без vblank/ввода, см. ROADMAP)",
+        "TTY-сессия: {} режим {}x{}@{} — modeset + page_flip + libinput",
         path.display(),
-        mode.size().0,
-        mode.size().1,
+        w,
+        h,
         mode.vrefresh()
     );
 
-    let mut display: smithay::reexports::wayland_server::Display<crate::state::CompositorState> =
-        smithay::reexports::wayland_server::Display::new()?;
-    let mut state = crate::state::CompositorState::new(&mut display, store);
-    state.set_viewport(mode.size().0 as u32, mode.size().1 as u32);
+    // 3. Два dumb-буфера (double buffering).
+    let make_frame = |device: &DrmDevice| -> Result<Frame> {
+        let dumb = device
+            .create_dumb_buffer((w, h), DrmFourcc::Xrgb8888, 32)
+            .context("create_dumb_buffer")?;
+        let fb = device
+            .add_framebuffer(&dumb, 24, 32)
+            .context("add_framebuffer")?;
+        Ok(Frame { dumb, fb })
+    };
+    let frames = [make_frame(&device)?, make_frame(&device)?];
 
-    let frame_time = std::time::Duration::from_micros(16_666);
-    loop {
-        let t0 = std::time::Instant::now();
-        if let Err(e) = present_frame(
-            &mut state,
-            &device,
-            &surface,
-            (mode.size().0 as u32, mode.size().1 as u32),
-        ) {
-            tracing::warn!("present_frame: {e:#}");
+    // 4. Wayland display + состояние композитора + seat-устройства.
+    let mut display: Display<CompositorState> = Display::new()?;
+    let mut state = CompositorState::new(&mut display, store);
+    state.set_viewport(w, h);
+    state.register_output(w, h);
+    let keyboard = state
+        .seat
+        .add_keyboard(Default::default(), 200, 25)
+        .map_err(|e| anyhow::anyhow!("keyboard: {e}"))?;
+    state.keyboard = Some(keyboard.clone());
+    let pointer = state.seat.add_pointer();
+    state.pointer = Some(pointer.clone());
+    crate::backend::load_session(&mut state);
+
+    let mut data = DrmData {
+        state,
+        display,
+        device,
+        surface,
+        crtc,
+        keyboard,
+        pointer,
+        size: (w, h),
+        frames,
+        next: 0,
+        need_modeset: true,
+        flip_pending: false,
+        active: session.is_active(),
+        started: Instant::now(),
+        frame_no: 0,
+        last_log: Instant::now(),
+    };
+
+    // 5. calloop-цикл.
+    let mut event_loop: EventLoop<DrmData> = EventLoop::try_new().context("calloop: EventLoop")?;
+    let handle = event_loop.handle();
+
+    // 5а. Wayland-сокет.
+    let socket = match std::env::var("WAYLAND_DISPLAY") {
+        Ok(name) if !name.is_empty() && !name.starts_with('/') => {
+            ListeningSocketSource::with_name(&name)
+                .or_else(|_| ListeningSocketSource::new_auto())
+                .map_err(|e| anyhow::anyhow!("wayland socket: {e:?}"))?
         }
-        let _ = display.dispatch_clients(&mut state);
-        let _ = display.flush_clients();
-        let spent = t0.elapsed();
-        if spent < frame_time {
-            std::thread::sleep(frame_time - spent);
-        }
-    }
+        _ => ListeningSocketSource::new_auto()
+            .map_err(|e| anyhow::anyhow!("wayland socket: {e:?}"))?,
+    };
+    let socket_name = socket.socket_name().to_string_lossy().into_owned();
+    std::env::set_var("WAYLAND_DISPLAY", &socket_name);
+    tracing::info!("Wayland-сокет: {socket_name}");
+    handle
+        .insert_source(socket, |stream, _, data: &mut DrmData| {
+            match data
+                .display
+                .handle()
+                .insert_client(stream, Arc::new(ClientData::default()))
+            {
+                Ok(_) => tracing::info!("wayland-клиент подключился"),
+                Err(e) => tracing::warn!("insert_client: {e}"),
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("calloop: socket: {e:?}"))?;
+
+    // 5б. libinput (клавиатура/мышь/колесо).
+    let mut libinput = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
+    libinput
+        .udev_assign_seat(&session.seat())
+        .map_err(|()| anyhow::anyhow!("udev_assign_seat({})", session.seat()))?;
+    let libinput_backend = LibinputInputBackend::new(libinput);
+    handle
+        .insert_source(libinput_backend, |event, _, data: &mut DrmData| {
+            crate::backend::handle_input_event(
+                &mut data.state,
+                event,
+                &data.keyboard,
+                &data.pointer,
+            );
+        })
+        .map_err(|e| anyhow::anyhow!("calloop: libinput: {e:?}"))?;
+
+    // 5в. vblank: снимает flip_pending, когда кадр реально ушёл на экран.
+    handle
+        .insert_source(
+            drm_notifier,
+            |event, _meta, data: &mut DrmData| match event {
+                DrmEvent::VBlank(crtc) => {
+                    if crtc == data.crtc {
+                        data.flip_pending = false;
+                    }
+                }
+                DrmEvent::Error(e) => tracing::warn!("DRM event error: {e}"),
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("calloop: drm: {e:?}"))?;
+
+    // 5г. Переключение VT: пауза/активация сессии.
+    handle
+        .insert_source(
+            session_notifier,
+            |event, _, data: &mut DrmData| match event {
+                SessionEvent::PauseSession => {
+                    tracing::info!("VT: сессия приостановлена");
+                    data.active = false;
+                    data.device.pause();
+                }
+                SessionEvent::ActivateSession => {
+                    tracing::info!("VT: сессия активирована");
+                    if let Err(e) = data.device.activate(false) {
+                        tracing::warn!("device.activate: {e}");
+                    }
+                    if let Err(e) = data.surface.reset_state() {
+                        tracing::warn!("surface.reset_state: {e}");
+                    }
+                    data.need_modeset = true;
+                    data.flip_pending = false;
+                    data.active = true;
+                }
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("calloop: session: {e:?}"))?;
+
+    // 5д. Тик кадра.
+    let timer = Timer::from_duration(FRAME_INTERVAL);
+    handle
+        .insert_source(timer, |_deadline, _, data: &mut DrmData| {
+            tick(data);
+            TimeoutAction::ToDuration(FRAME_INTERVAL)
+        })
+        .map_err(|e| anyhow::anyhow!("calloop: timer: {e:?}"))?;
+
+    tracing::info!("TTY-сессия zui-tad запущена");
+    event_loop.run(Duration::from_millis(250), &mut data, |_| {})?;
+    Ok(())
 }

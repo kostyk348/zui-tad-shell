@@ -2,5 +2,7 @@
 Name=ZUI-TAD
 Comment=Infinite-canvas Wayland desktop with phosphor shell
 Exec=/usr/local/bin/zui-tad-session
+TryExec=/usr/local/bin/zui-tad-session
 Type=Application
 DesktopNames=zui-tad
+Keywords=canvas;infinite;zoom;wayland;

@@ -1,23 +1,47 @@
 #!/bin/sh
-# Обёртка сессии: ZUI-TAD как настоящий рабочий стол (DM или TTY).
-# Логи — в $XDG_STATE_HOME/zui-tad.log (или ~/.local/state).
+# Обёртка сессии: ZUI-TAD как настоящий рабочий стол (экран входа DM или TTY).
+# Логи — в $XDG_STATE_HOME/zui-tad/zui-tad.log (или ~/.local/state/zui-tad).
 set -e
 state="${XDG_STATE_HOME:-$HOME/.local/state}/zui-tad"
 mkdir -p "$state"
 export XDG_CURRENT_DESKTOP=zui-tad
 export XDG_SESSION_DESKTOP=zui-tad
 export XDG_SESSION_TYPE=wayland
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+# Имя Wayland-сокета фиксируем заранее: клиенты (xwayland-satellite, автозапуск)
+# должны знать его до старта композитора.
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-zui-tad-0}"
 # store/session холста — рядом с состоянием, а не в cwd
 export ZUI_STORE_PATH="${ZUI_STORE_PATH:-$state/store.sled}"
 export ZUI_SESSION_PATH="${ZUI_SESSION_PATH:-$state/session.json}"
 
-# X11-приложения: поднимаем xwayland-satellite (он даёт X-сервер поверх нас)
+bin="${ZUI_COMPOSITOR:-}"
+if [ -z "$bin" ]; then
+    if [ -x /usr/local/bin/zui-compositor ]; then
+        bin=/usr/local/bin/zui-compositor
+    else
+        bin="$(command -v zui-compositor 2>/dev/null || true)"
+    fi
+fi
+if [ -z "$bin" ]; then
+    echo "zui-compositor не найден" >>"$state/zui-tad.log"
+    exit 1
+fi
+
+# X11-приложения: xwayland-satellite поднимается ПОСЛЕ того, как композитор
+# создал Wayland-сокет, иначе ему некуда подключаться.
 if command -v xwayland-satellite >/dev/null 2>&1; then
-    xwayland-satellite :0 >>"$state/xwayland.log" 2>&1 &
+    (
+        i=0
+        while [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && [ "$i" -lt 400 ]; do
+            i=$((i + 1))
+            sleep 0.05
+        done
+        exec xwayland-satellite :0
+    ) >>"$state/xwayland.log" 2>&1 &
     export DISPLAY=:0
-    echo "xwayland-satellite запущен, DISPLAY=:0" >>"$state/zui-tad.log"
 else
-    echo "xwayland-satellite не найден — X11-приложения будут недоступны" >>"$state/zui-tad.log"
+    echo "xwayland-satellite не найден — X11-приложения недоступны" >>"$state/zui-tad.log"
 fi
 
 # Автозапуск: свои команды — в этот файл (по одной на строку)
@@ -26,4 +50,4 @@ if [ -x "$autostart" ]; then
     "$autostart" >>"$state/autostart.log" 2>&1 &
 fi
 
-exec /usr/local/bin/zui-compositor "$@" >>"$state/zui-tad.log" 2>&1
+exec "$bin" --drm-render "$@" >>"$state/zui-tad.log" 2>&1

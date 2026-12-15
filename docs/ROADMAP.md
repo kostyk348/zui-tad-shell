@@ -27,16 +27,22 @@
 Состояние: **слои 0 и 1 написаны**.
 * слой 0 (`--drm`) — проверен вживую: libseat-сессия, карта, crtc и коннекторы
   с режимами (eDP-1 → 1920x1200);
-* слой 1 (`--drm-render`) — **компилируется**: `present_frame()` собирает кадр
-  CPU-композитором (`cpu.rs`) и отправляет его в dumb buffer
-  (`create_dumb_buffer → map_dumb_buffer → add_framebuffer → page_flip`).
+* слой 1 (`--drm-render`) — **собран** (0.3.0) как одна calloop-сессия:
+  libseat + notifier VT (пауза/активация), Wayland-сокет (`ListeningSocketSource`),
+  ввод (`LibinputInputBackend` → обобщённый `handle_input_event`),
+  vblank (`DrmDeviceNotifier`), два dumb-буфера (double buffering), первый кадр —
+  `commit` (modeset), дальше `page_flip`; карта выбирается по подключённому
+  коннектору, CRTC — по его энкодеру. Кадр собирает CPU-композитор (`cpu.rs`).
   Ключ к разгадке: маппируемый буфер — это `drm::control::dumbbuffer::DumbBuffer`
-  из drm-крейта, а smithay'ев `allocator::dumb::DumbBuffer` не имеет `map`;
-  путь собран только на API drm-крейта.
+  из drm-крейта, а smithay'ев `allocator::dumb::DumbBuffer` не имеет `map`.
+  **Рантайм-проверки ещё нет**: в среде разработки X11 держит DRM-master.
+  Первый прогон — вход через `zui-tad-session` из экрана входа; лог
+  `~/.local/state/zui-tad/zui-tad.log`.
+* остаток блока: `ext-idle-notify` и мультимонитор (по выходу на каждый CRTС).
 
-### Последний блок: calloop (выверенные факты для исполнителя)
+### Последний блок: calloop (выверенные факты — блок выполнен в 0.3.0)
 
-Факты, проверенные по исходникам (чтобы не искать заново):
+Факты, проверенные по исходникам (по ним и сделана сессия):
 
 | Нужно | Что есть |
 |---|---|

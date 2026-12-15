@@ -121,13 +121,14 @@ WAYLAND_DISPLAY=zui-tad-0 grim shot.png    # screenshots work
 ### 3. Install as a session
 
 ```bash
-./install.sh            # binaries + display-manager session entries (needs sudo)
-./install.sh --user     # same into ~/.local
+sudo -S -p '' ./install.sh       # binaries + session entry in wayland-sessions (system-wide)
+./install.sh --user     # same into ~/.local (Exec path is written absolute)
 zui-compositor --check  # readiness report: DRM cards, connectors, input, X11, config
 ```
-Then pick **ZUI-TAD** on your login screen (or run from a TTY).
-The session wrapper auto-starts `xwayland-satellite` and your
-`~/.config/zui-tad/autostart.sh`.
+Then pick **ZUI-TAD** on your login screen (or run `zui-tad-session` from a TTY).
+The wrapper starts `zui-compositor --drm-render`, waits for the Wayland socket, then brings up
+`xwayland-satellite` and your `~/.config/zui-tad/autostart.sh`. Everything it prints goes to
+`~/.local/state/zui-tad/zui-tad.log` (`xwayland.log` next to it).
 
 ## Performance (measured)
 
@@ -240,8 +241,8 @@ The chrome lives in `phosphor::chrome` (pure `tiny_skia`, three unit tests) and 
 | shell in the compositor (panel, palette, help, HUD, toasts) | ✅ verified live |
 | session restore (dormant + slot adoption) | ✅ verified live |
 | **screenshots** (`wlr-screencopy`, `grim` inside) | ✅ verified live |
-| DRM/TTY backend | ⚠ layer 0 **verified live** (`--drm`: session, card, connectors); layer 1 **written & compiling** (`--drm-render`: dumb buffer + `page_flip`) — needs a real TTY to verify |
-| `ext-idle-notify`, TTY input, vblank sync, multi-monitor | ❌ one coherent piece of work: the calloop transition (details in `docs/ROADMAP.md`) |
+| DRM/TTY backend | ⚠ session **implemented** (`--drm-render`: libseat VT, Wayland socket, libinput, vblank, double-buffered dumb buffers + `commit`/`page_flip`) — **not yet verified on a live VT**; first run logs to `~/.local/state/zui-tad/zui-tad.log` |
+| `ext-idle-notify`, multi-monitor, GPU planes | ❌ next: idle-notify wiring, per-output rendering |
 
 ## Contributing
 

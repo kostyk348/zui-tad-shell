@@ -21,6 +21,49 @@ use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use crate::shell::ShellCtx;
 use crate::state::CompositorState;
 
+/// Кадр холста с программным курсором — для DRM-сессии (системного курсора там нет).
+///
+/// `wlr-screencopy` отдаёт кадр БЕЗ курсора (так его ждут клиенты скриншотов),
+/// а на TTY курсор рисовать больше некому, поэтому он добавляется только здесь.
+pub fn compose_with_cursor(state: &mut CompositorState, size: (u32, u32)) -> Pixmap {
+    let mut pm = compose(state, size);
+    let accent = Palette::of(state.shell.mode).primary;
+    let (x, y) = (state.pointer_pos.x, state.pointer_pos.y);
+    draw_cursor(&mut pm, x, y, accent);
+    pm
+}
+
+/// Стрелка 13 px: тёмный контур + янтарная заливка (стиль оболочки).
+pub(crate) fn draw_cursor(pm: &mut Pixmap, x: f32, y: f32, accent: [u8; 4]) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let (cx, cy) = (x.round() as i32, y.round() as i32);
+    let put = |pm: &mut Pixmap, px: i32, py: i32, rgba: [u8; 4]| {
+        if px < 0 || py < 0 || px >= w || py >= h {
+            return;
+        }
+        let idx = (py as usize * w as usize + px as usize) * 4;
+        let data = pm.data_mut();
+        data[idx] = rgba[0];
+        data[idx + 1] = rgba[1];
+        data[idx + 2] = rgba[2];
+        data[idx + 3] = 255;
+    };
+    // контур (на пиксель шире заливки)
+    for dy in 0..14 {
+        let span = dy / 2 + 1;
+        for dx in -1..=span {
+            put(pm, cx + dx, cy + dy, [0x11, 0x13, 0x14, 255]);
+        }
+    }
+    // заливка
+    for dy in 0..12 {
+        let span = dy / 2;
+        for dx in 0..=span {
+            put(pm, cx + dx, cy + dy, accent);
+        }
+    }
+}
+
 /// Собрать кадр холста в пиксмап заданного размера.
 pub fn compose(state: &mut CompositorState, size: (u32, u32)) -> Pixmap {
     let (w, h) = size;
@@ -200,4 +243,47 @@ pub fn write_into_shm(
         true
     })
     .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_paints_a_visible_arrow() {
+        let mut pm = Pixmap::new(64, 64).unwrap();
+        blit::fill(&mut pm, [0, 0, 0, 255]);
+        draw_cursor(&mut pm, 10.0, 10.0, [235, 211, 162, 255]);
+        let d = pm.data();
+        let inside = (10 * 64 + 10) * 4;
+        assert!(
+            d[inside] > 20 || d[inside + 1] > 20 || d[inside + 2] > 20,
+            "под курсором должен быть видимый пиксель"
+        );
+        let outside = (40 * 64 + 40) * 4;
+        assert_eq!(
+            &d[outside..outside + 3],
+            &[0, 0, 0],
+            "фон вне курсора не тронут"
+        );
+    }
+
+    #[test]
+    fn cursor_is_clipped_at_the_edges() {
+        let mut pm = Pixmap::new(8, 8).unwrap();
+        blit::fill(&mut pm, [0, 0, 0, 255]);
+        // целиком за краем: не паникует и не трогает кадр
+        draw_cursor(&mut pm, -100.0, -100.0, [255, 255, 255, 255]);
+        draw_cursor(&mut pm, 100.0, 100.0, [255, 255, 255, 255]);
+        assert!(
+            pm.data().iter().step_by(4).all(|c| *c == 0),
+            "кадр не изменён"
+        );
+        // частично за краем: рисуется только попавшая в кадр часть
+        draw_cursor(&mut pm, -2.0, -2.0, [255, 255, 255, 255]);
+        assert!(
+            pm.data().iter().step_by(4).any(|c| *c == 255),
+            "видимая часть курсора нарисована"
+        );
+    }
 }
