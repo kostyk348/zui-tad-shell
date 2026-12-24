@@ -2,7 +2,7 @@
 name = "phosphor"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Phosphor UI — оболочка ZUI-TAD в вайбе Dead Space RIG / Signalis"
 
 [dependencies]
